@@ -1,0 +1,19 @@
+# 빌드 결과
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+build/
+
+# 테스트가 만드는 그림
+*.bmp
+
+# 팀원 전달용 zip, 이전 버전, 외부 도구
+팀원_zip/
+archive/
+ponytail/
+
+# 발표·보고서 원본 (용량 큼)
+*.pptx
+*.docx
