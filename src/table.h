@@ -1,4 +1,3 @@
-#pragma once
 /* table.h — 당구대 규격, 당구대(천) 찾기, 모서리 정리   담당: 이승식 */
 #ifndef TABLE_H
 #define TABLE_H

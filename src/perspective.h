@@ -1,4 +1,3 @@
-#pragma once
 /* perspective.h — 원근 보정 (호모그래피)   담당: 이승식 */
 #ifndef PERSPECTIVE_H
 #define PERSPECTIVE_H
