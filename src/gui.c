@@ -81,6 +81,7 @@
 #define C_CLOTH   RGB(44, 92, 172)
 #define C_GREEN   RGB(0, 230, 120)
 #define C_ORANGE  RGB(246, 150, 52)
+#define C_CUE     RGB(18, 176, 96)
 
 #define VIEW_PHOTO  0
 #define VIEW_RESULT 1
@@ -97,6 +98,7 @@ static HFONT g_font_title, g_font_btn, g_font_text, g_font_small, g_font_label, 
 static DibCache g_photo_dib;
 static int g_view = VIEW_PHOTO;   /* 왼쪽 상자에 사진 / 결과 중 무엇을 보여 줄지 */
 static int g_sel = 0;             /* 지금 보고 있는 추천 번호 (0부터) */
+static int g_analyzed = 0;        /* 지금 상태로 [분석]을 했는지 (수구·모서리를 바꾸면 0) */
 static int g_clicking = 0;
 static Point g_clicks[4];
 static int g_click_count = 0;
@@ -231,11 +233,11 @@ static void circle(HDC dc, int cx, int cy, int r, long fill, COLORREF border, in
         DeleteObject(brush);
 }
 
-/* 광택이 있는 공 하나 */
-static void draw_ball(HDC dc, int cx, int cy, int r, int id)
+/* 광택이 있는 공 하나. k = 크게 그릴 때의 배율 (테두리 두께에 곱한다) */
+static void draw_ball_k(HDC dc, int cx, int cy, int r, int id, int k)
 {
     COLORREF edge = id == BALL_WHITE ? RGB(170, 170, 165) : RGB(60, 30, 20);
-    circle(dc, cx, cy, r, (long)ball_fill(id), edge, 1);
+    circle(dc, cx, cy, r, (long)ball_fill(id), edge, k);
     circle(dc, cx - r / 3, cy - r / 3, r / 4 + 1, (long)RGB(255, 255, 255), RGB(255, 255, 255), 1);
 }
 
@@ -316,96 +318,201 @@ static HPEN thick_pen(int width, COLORREF color, int dashed)
                         (DWORD)width, &lb, 0, NULL);
 }
 
+/* ---------- 부드럽게 그리기 (안티에일리어싱) ----------
+ * GDI 로 그린 선과 원은 가장자리가 계단처럼 보인다.
+ * 그래서 SS 배 크게 그린 뒤 줄여서 붙인다. 줄일 때 HALFTONE 모드가 주변 픽셀을
+ * 평균 내 주므로 가장자리가 부드러워진다. 글씨는 원래 크기로 따로 쓴다 (더 선명함). */
+#define SS 3
+
+typedef struct {
+    HDC big;
+    HBITMAP bmp;
+    HGDIOBJ old;
+    int x, y, w, h;
+} Smooth;
+
+/* (x, y, w, h) 칸을 SS 배 크기로 그릴 준비. 돌려준 DC 에 그린 뒤 smooth_end 를 부른다 */
+static HDC smooth_begin(Smooth *sm, HDC dc, int x, int y, int w, int h, COLORREF bg)
+{
+    sm->x = x; sm->y = y; sm->w = w; sm->h = h;
+    sm->big = CreateCompatibleDC(dc);
+    sm->bmp = CreateCompatibleBitmap(dc, w * SS, h * SS);
+    sm->old = SelectObject(sm->big, sm->bmp);
+    fill_rect(sm->big, 0, 0, w * SS, h * SS, bg);
+    return sm->big;
+}
+
+static void smooth_end(Smooth *sm, HDC dc)
+{
+    SetStretchBltMode(dc, HALFTONE);
+    SetBrushOrgEx(dc, 0, 0, NULL);
+    StretchBlt(dc, sm->x, sm->y, sm->w, sm->h, sm->big, 0, 0, sm->w * SS, sm->h * SS, SRCCOPY);
+    SelectObject(sm->big, sm->old);
+    DeleteObject(sm->bmp);
+    DeleteDC(sm->big);
+}
+
 /* ---------- 왼쪽: 당구대 그림 ---------- */
 
-static void paint_table(HDC dc, int bx, int by, int bw, int bh)
+/* 경로를 화면 점으로 바꾼다. 앞 점과 너무 가까운 점은 건너뛰어 선이 떨려 보이지 않게 한다 */
+static int path_to_points(const TableMap *m, const Point *src, int from, int to, POINT *out, int k)
+{
+    int i, n = 0;
+    for (i = from; i <= to; i++) {
+        POINT q = table_to_screen(m, src[i]);
+        if (n > 0 && i < to && hypot(q.x - out[n - 1].x, q.y - out[n - 1].y) < 2.5 * k)
+            continue;
+        out[n++] = q;
+    }
+    return n;
+}
+
+/* 수구 위에 붙이는 "수구" 표시 칸. 위쪽 쿠션에 너무 가까우면 공 아래에 붙인다 */
+static RECT cue_badge(const TableMap *m, int k)
+{
+    RECT b;
+    POINT q = table_to_screen(m, g_app->balls[g_app->cue]);
+    int r = (int)(g_app->table.ball_radius * m->s + 0.5);
+    int w = 50 * k, h = 24 * k, top = q.y - r - 9 * k - h;
+    if (top < m->top)
+        top = q.y + r + 9 * k;
+    b.left = q.x - w / 2;
+    b.right = b.left + w;
+    b.top = top;
+    b.bottom = top + h;
+    return b;
+}
+
+static void path_line(HDC dc, const POINT *pts, int n, int width, COLORREF color, int dashed)
+{
+    HPEN pen = thick_pen(width, color, dashed);
+    HGDIOBJ old = SelectObject(dc, pen);
+    Polyline(dc, pts, n);
+    SelectObject(dc, old);
+    DeleteObject(pen);
+}
+
+/* 당구대의 그림 부분 (k 배 크기 좌표로 그린다) */
+static void draw_table_shapes(HDC dc, const TableMap *m, int k)
 {
     static POINT pts[MAX_PATH_POINTS];
     const App *a = g_app;
     const Table *t = &a->table;
-    TableMap m = table_map(bx, by, bw, bh);
-    int pw = (int)(t->length * m.s + 0.5), ph = (int)(t->width * m.s + 0.5);
-    int px = (int)m.left, py = (int)m.top;
-    int r = (int)(t->ball_radius * m.s + 0.5);
-    int i, n, g;
+    int pw = (int)(t->length * m->s + 0.5), ph = (int)(t->width * m->s + 0.5);
+    int px = (int)(m->left + 0.5), py = (int)(m->top + 0.5);
+    int r = (int)(t->ball_radius * m->s + 0.5);
+    int rail = RAIL * k, i, n, g;
+    COLORREF dia = RGB(240, 232, 214), white = RGB(255, 255, 255);
 
     /* 레일(나무) → 쿠션 → 천 */
-    fill_round(dc, px - RAIL, py - RAIL, pw + 2 * RAIL, ph + 2 * RAIL, 30, C_RAIL, C_RAIL);
-    fill_rect(dc, px - 7, py - 7, pw + 14, ph + 14, C_CUSHION);
+    fill_round(dc, px - rail, py - rail, pw + 2 * rail, ph + 2 * rail, 30 * k, C_RAIL, C_RAIL);
+    fill_rect(dc, px - 7 * k, py - 7 * k, pw + 14 * k, ph + 14 * k, C_CUSHION);
     fill_rect(dc, px, py, pw, ph, C_CLOTH);
 
     /* 다이아몬드(레일 위 점): 긴 쿠션 8칸, 짧은 쿠션 4칸 */
     for (i = 1; i < 8; i++) {
         int x = px + pw * i / 8;
-        circle(dc, x, py - RAIL / 2 - 3, 3, (long)RGB(240, 232, 214), RGB(240, 232, 214), 1);
-        circle(dc, x, py + ph + RAIL / 2 + 3, 3, (long)RGB(240, 232, 214), RGB(240, 232, 214), 1);
+        circle(dc, x, py - rail / 2 - 3 * k, 3 * k, (long)dia, dia, 1);
+        circle(dc, x, py + ph + rail / 2 + 3 * k, 3 * k, (long)dia, dia, 1);
     }
     for (i = 1; i < 4; i++) {
         int y = py + ph * i / 4;
-        circle(dc, px - RAIL / 2 - 3, y, 3, (long)RGB(240, 232, 214), RGB(240, 232, 214), 1);
-        circle(dc, px + pw + RAIL / 2 + 3, y, 3, (long)RGB(240, 232, 214), RGB(240, 232, 214), 1);
+        circle(dc, px - rail / 2 - 3 * k, y, 3 * k, (long)dia, dia, 1);
+        circle(dc, px + pw + rail / 2 + 3 * k, y, 3 * k, (long)dia, dia, 1);
     }
 
-    /* 목적구 경로: 주황 실선 */
-    n = a->target_path_count;
-    if (a->rec_count > 0 && n > 1) {
-        HPEN pen = thick_pen(3, C_ORANGE, 0);
-        HGDIOBJ old = SelectObject(dc, pen);
-        for (i = 0; i < n; i++)
-            pts[i] = table_to_screen(&m, a->target_path[i]);
-        Polyline(dc, pts, n);
-        SelectObject(dc, old);
-        DeleteObject(pen);
-        circle(dc, pts[n - 1].x, pts[n - 1].y, r, -1, C_ORANGE, 1);   /* 목적구가 멈추는 곳 */
+    /* 목적구 경로: 주황 실선, 멈추는 곳은 주황 원 */
+    if (a->rec_count > 0 && a->target_path_count > 1) {
+        n = path_to_points(m, a->target_path, 0, a->target_path_count - 1, pts, k);
+        path_line(dc, pts, n, 3 * k, C_ORANGE, 0);
+        circle(dc, pts[n - 1].x, pts[n - 1].y, r, -1, C_ORANGE, 2 * k);
     }
 
     /* 수구 경로: 맞기 전은 점선, 고스트볼은 점선 원, 맞은 뒤는 실선 */
-    n = a->path_count;
-    if (a->rec_count > 0 && n > 1) {
-        HPEN pen;
-        HGDIOBJ old;
-        for (i = 0; i < n; i++)
-            pts[i] = table_to_screen(&m, a->path[i]);
+    if (a->rec_count > 0 && a->path_count > 1) {
         g = ghost_index();
         if (g < 0) g = 0;
-
         if (g > 0) {
-            pen = thick_pen(3, RGB(255, 255, 255), 1);
-            old = SelectObject(dc, pen);
-            Polyline(dc, pts, g + 1);
-            SelectObject(dc, old);
+            n = path_to_points(m, a->path, 0, g, pts, k);
+            path_line(dc, pts, n, 3 * k, white, 1);
+        }
+        n = path_to_points(m, a->path, g, a->path_count - 1, pts, k);
+        path_line(dc, pts, n, 3 * k, white, 0);
+        circle(dc, pts[n - 1].x, pts[n - 1].y, r, -1, RGB(225, 232, 255), 2 * k);   /* 수구가 멈추는 곳 */
+        if (g > 0) {
+            POINT gp = table_to_screen(m, a->path[g]);
+            HPEN pen = thick_pen(2 * k, white, 1);
+            HGDIOBJ op = SelectObject(dc, pen), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            Ellipse(dc, gp.x - r, gp.y - r, gp.x + r, gp.y + r);
+            SelectObject(dc, ob);
+            SelectObject(dc, op);
             DeleteObject(pen);
         }
-        pen = thick_pen(3, RGB(255, 255, 255), 0);
-        old = SelectObject(dc, pen);
-        Polyline(dc, pts + g, n - g);
-        SelectObject(dc, old);
-        DeleteObject(pen);
-
-        if (g > 0) {
-            pen = thick_pen(2, RGB(255, 255, 255), 1);
-            old = SelectObject(dc, pen);
-            SelectObject(dc, GetStockObject(NULL_BRUSH));
-            Ellipse(dc, pts[g].x - r, pts[g].y - r, pts[g].x + r + 1, pts[g].y + r + 1);
-            SelectObject(dc, old);
-            DeleteObject(pen);
-        }
-        /* 수구가 멈추는 곳 */
-        circle(dc, pts[n - 1].x, pts[n - 1].y, r, -1, RGB(210, 220, 255), 1);
     }
 
-    /* 공 */
+    /* 공. 수구는 초록 고리 + "수구" 표시 칸 */
     for (i = 0; i < BALL_COUNT; i++) {
         POINT q;
         if (!a->ball_found[i]) continue;
-        q = table_to_screen(&m, a->balls[i]);
+        q = table_to_screen(m, a->balls[i]);
         if (i == a->cue)
-            circle(dc, q.x, q.y, r + 5, -1, C_GREEN, 2);
-        draw_ball(dc, q.x, q.y, r, i);
-        if (i == BALL_RED1) text_w(dc, q.x + r + 3, q.y - r - 16, L"1", g_font_btn, RGB(255, 255, 255));
-        if (i == BALL_RED2) text_w(dc, q.x + r + 3, q.y - r - 16, L"2", g_font_btn, RGB(255, 255, 255));
-        if (i == a->cue)    text_w(dc, q.x - 14, q.y + r + 6, L"수구", g_font_small, C_GREEN);
+            circle(dc, q.x, q.y, r + 6 * k, -1, C_CUE, 3 * k);
+        if (i == BALL_RED1 || i == BALL_RED2)   /* 빨간공은 번호를 쓰므로 광택 점 없이 */
+            circle(dc, q.x, q.y, r, (long)ball_fill(i), RGB(60, 30, 20), k);
+        else
+            draw_ball_k(dc, q.x, q.y, r, i, k);
     }
+    if (a->ball_found[a->cue]) {
+        RECT b = cue_badge(m, k);
+        fill_round(dc, b.left, b.top, b.right - b.left, b.bottom - b.top, b.bottom - b.top, C_CUE, C_CUE);
+    }
+}
+
+/* 당구대 위 글씨 (원래 크기로 써야 선명하다) */
+static void draw_table_labels(HDC dc, const TableMap *m)
+{
+    const App *a = g_app;
+    int r = (int)(a->table.ball_radius * m->s + 0.5), i;
+    POINT q;
+
+    /* 빨간공 번호는 공 안에 쓴다 (경로 선과 겹치지 않게) */
+    for (i = BALL_RED1; i <= BALL_RED2; i++) {
+        RECT box;
+        HGDIOBJ old;
+        if (!a->ball_found[i]) continue;
+        q = table_to_screen(m, a->balls[i]);
+        old = SelectObject(dc, g_font_btn);
+        SetBkMode(dc, TRANSPARENT);
+        box.left = q.x - r + 1; box.right = q.x + r + 1; box.top = q.y - r + 1; box.bottom = q.y + r + 1;
+        SetTextColor(dc, RGB(110, 20, 15));
+        DrawTextW(dc, i == BALL_RED1 ? L"1" : L"2", -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        OffsetRect(&box, -1, -1);
+        SetTextColor(dc, RGB(255, 255, 255));
+        DrawTextW(dc, i == BALL_RED1 ? L"1" : L"2", -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, old);
+    }
+    if (a->ball_found[a->cue]) {
+        RECT b = cue_badge(m, 1);
+        HGDIOBJ old = SelectObject(dc, g_font_btn);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 255, 255));
+        DrawTextW(dc, L"수구", -1, &b, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, old);
+    }
+}
+
+static void paint_table(HDC dc, int bx, int by, int bw, int bh)
+{
+    Smooth sm;
+    TableMap m1 = table_map(bx, by, bw, bh);   /* 원래 크기 (글씨용) */
+    TableMap mk = table_map(0, 0, bw, bh);     /* SS 배 크기 (그림용) */
+    HDC big = smooth_begin(&sm, dc, bx, by, bw, bh, C_BG);
+    mk.left *= SS;
+    mk.top *= SS;
+    mk.s *= SS;
+    draw_table_shapes(big, &mk, SS);
+    smooth_end(&sm, dc);
+    draw_table_labels(dc, &m1);
 }
 
 /* ---------- 왼쪽: 원본 사진 (모서리 확인/찍기용) ---------- */
@@ -456,48 +563,53 @@ static void paint_photo(HDC dc)
     if (a->has_homography)
         for (i = 0; i < BALL_COUNT; i++) {
             Point p, q;
+            int rad;
             if (!a->ball_found[i]) continue;
             p = homography_apply(&a->table_to_photo, a->balls[i]);
             q.x = a->balls[i].x + a->table.ball_radius * 1.6;
             q.y = a->balls[i].y;
             q = homography_apply(&a->table_to_photo, q);
-            circle(dc, ox + (int)(p.x * s), oy + (int)(p.y * s),
-                   (int)(hypot(q.x - p.x, q.y - p.y) * s) + 2, -1, mark_color(i), 2);
+            rad = (int)(hypot(q.x - p.x, q.y - p.y) * s) + 2;
+            circle(dc, ox + (int)(p.x * s), oy + (int)(p.y * s), rad, -1, mark_color(i), 2);
+            if (i == a->cue) {
+                circle(dc, ox + (int)(p.x * s), oy + (int)(p.y * s), rad + 5, -1, C_GREEN, 3);
+                label_shadow(dc, ox + (int)(p.x * s) - 16, oy + (int)(p.y * s) - rad - 30, L"수구", C_GREEN);
+            }
         }
 }
 
-/* ---------- 오른쪽 카드의 그림 아이콘 ---------- */
+/* ---------- 오른쪽 카드의 그림 아이콘 (k 배 크기로 그린다) ---------- */
 
 /* 두께: 목적구(색 공)와 수구(테두리 원)가 겹친 정도 */
-static void icon_thickness(HDC dc, int cx, int cy, const Recommendation *r)
+static void icon_thickness(HDC dc, int cx, int cy, int k, const Recommendation *r)
 {
-    int rad = 24;
+    int rad = 24 * k;
     double off = 2.0 * rad * (1.0 - r->thickness);   /* 정면이면 0, 스치면 지름만큼 */
     int side = r->hit_side;
     int tx = cx - (int)(side * off / 2), ux = cx + (int)(side * off / 2);
-    draw_ball(dc, tx, cy, rad, r->first_target);
-    circle(dc, ux, cy, rad, -1, C_TEXT, 3);
+    draw_ball_k(dc, tx, cy, rad, r->first_target, k);
+    circle(dc, ux, cy, rad, -1, C_TEXT, 3 * k);
 }
 
 /* 당점: 수구 정면에 빨간 점 */
-static void icon_tip(HDC dc, int cx, int cy, const Shot *s)
+static void icon_tip(HDC dc, int cx, int cy, int k, const Shot *s)
 {
-    int rad = 30;
-    HPEN pen = CreatePen(PS_SOLID, 1, RGB(190, 190, 180));
+    int rad = 30 * k;
+    HPEN pen = CreatePen(PS_SOLID, k, RGB(200, 200, 190));
     HGDIOBJ old;
-    circle(dc, cx, cy, rad, (long)RGB(250, 248, 240), C_TEXT, 2);
+    circle(dc, cx, cy, rad, (long)RGB(250, 248, 240), C_TEXT, 2 * k);
     old = SelectObject(dc, pen);
-    MoveToEx(dc, cx - rad + 3, cy, NULL); LineTo(dc, cx + rad - 2, cy);
-    MoveToEx(dc, cx, cy - rad + 3, NULL); LineTo(dc, cx, cy + rad - 2);
+    MoveToEx(dc, cx - rad + 3 * k, cy, NULL); LineTo(dc, cx + rad - 2 * k, cy);
+    MoveToEx(dc, cx, cy - rad + 3 * k, NULL); LineTo(dc, cx, cy + rad - 2 * k);
     SelectObject(dc, old);
     DeleteObject(pen);
     /* 당점 값은 반지름 단위 (-0.5 ~ +0.5) */
-    circle(dc, cx + (int)(s->tip_side * rad), cy - (int)(s->tip_vert * rad), 6,
+    circle(dc, cx + (int)(s->tip_side * rad), cy - (int)(s->tip_vert * rad), 6 * k,
            (long)RGB(220, 66, 54), RGB(220, 66, 54), 1);
 }
 
 /* 화살표 머리: (x,y) 끝에서 (dx,dy) 방향 */
-static void arrow_head(HDC dc, double x, double y, double dx, double dy, COLORREF color)
+static void arrow_head(HDC dc, double x, double y, double dx, double dy, COLORREF color, int k)
 {
     POINT p[3];
     double len = hypot(dx, dy);
@@ -505,9 +617,9 @@ static void arrow_head(HDC dc, double x, double y, double dx, double dy, COLORRE
     HPEN pen = CreatePen(PS_SOLID, 1, color);
     HGDIOBJ ob = SelectObject(dc, brush), op = SelectObject(dc, pen);
     dx /= len; dy /= len;
-    p[0].x = (LONG)(x + dx * 9);  p[0].y = (LONG)(y + dy * 9);
-    p[1].x = (LONG)(x - dy * 7);  p[1].y = (LONG)(y + dx * 7);
-    p[2].x = (LONG)(x + dy * 7);  p[2].y = (LONG)(y - dx * 7);
+    p[0].x = (LONG)(x + dx * 9 * k);  p[0].y = (LONG)(y + dy * 9 * k);
+    p[1].x = (LONG)(x - dy * 7 * k);  p[1].y = (LONG)(y + dx * 7 * k);
+    p[2].x = (LONG)(x + dy * 7 * k);  p[2].y = (LONG)(y - dx * 7 * k);
     Polygon(dc, p, 3);
     SelectObject(dc, ob);
     SelectObject(dc, op);
@@ -516,38 +628,39 @@ static void arrow_head(HDC dc, double x, double y, double dx, double dy, COLORRE
 }
 
 /* 회전: 좌우 회전은 둥근 화살표, 밀기/끌기는 위/아래 화살표 */
-static void icon_spin(HDC dc, int cx, int cy, const Shot *s)
+static void icon_spin(HDC dc, int cx, int cy, int k, const Shot *s)
 {
     int has_side = fabs(s->tip_side) >= 0.05, has_vert = fabs(s->tip_vert) >= 0.05;
-    HPEN pen = thick_pen(4, C_BLUE, 0);
-    HGDIOBJ old = SelectObject(dc, pen);
+    int rad = 24 * k;
+    HPEN pen;
+    HGDIOBJ old;
 
     if (!has_side && !has_vert) {
-        SelectObject(dc, old);
-        DeleteObject(pen);
-        circle(dc, cx, cy, 24, -1, C_LINE, 3);
-        circle(dc, cx, cy, 4, (long)C_GRAY, C_GRAY, 1);
+        circle(dc, cx, cy, rad, -1, C_LINE, 3 * k);
+        circle(dc, cx, cy, 4 * k, (long)C_GRAY, C_GRAY, 1);
         return;
     }
+    pen = thick_pen(4 * k, C_BLUE, 0);
+    old = SelectObject(dc, pen);
     if (has_side) {
-        /* 반지름 24 의 원호 280도. 오른쪽 회전 = 시계 방향 */
+        /* 원호 280도. 오른쪽 회전 = 시계 방향 */
         POINT p[41];
         double dir = s->tip_side > 0 ? -1.0 : 1.0, start = s->tip_side > 0 ? 100.0 : 80.0;
         double th = 0;
-        int k;
-        for (k = 0; k <= 40; k++) {
-            th = (start + dir * 280.0 * k / 40) * 3.14159265 / 180.0;
-            p[k].x = cx + (LONG)(24 * cos(th));
-            p[k].y = cy - (LONG)(24 * sin(th));
+        int j;
+        for (j = 0; j <= 40; j++) {
+            th = (start + dir * 280.0 * j / 40) * 3.14159265 / 180.0;
+            p[j].x = cx + (LONG)(rad * cos(th));
+            p[j].y = cy - (LONG)(rad * sin(th));
         }
         Polyline(dc, p, 41);
-        arrow_head(dc, p[40].x, p[40].y, dir * -sin(th), dir * -cos(th), C_BLUE);
+        arrow_head(dc, p[40].x, p[40].y, dir * -sin(th), dir * -cos(th), C_BLUE, k);
     }
     if (has_vert) {
-        int len = has_side ? 10 : 22, up = s->tip_vert > 0 ? -1 : 1;
+        int len = (has_side ? 10 : 22) * k, up = s->tip_vert > 0 ? -1 : 1;
         MoveToEx(dc, cx, cy - up * len, NULL);
-        LineTo(dc, cx, cy + up * (len - 4));
-        arrow_head(dc, cx, cy + up * (len - 4), 0, up, C_BLUE);
+        LineTo(dc, cx, cy + up * (len - 4 * k));
+        arrow_head(dc, cx, cy + up * (len - 4 * k), 0, up, C_BLUE, k);
     }
     SelectObject(dc, old);
     DeleteObject(pen);
@@ -590,6 +703,9 @@ static void paint_cards(HDC dc)
     int row_h = (CARD_H - 24) / 5, i;
     int lx = CARD_X + 26, icx = CARD_X + CARD_W - 66;
     char value[128], sub[128];
+    Smooth sm;
+    HDC big;
+    const int box = 110, c = box / 2 * SS;   /* 아이콘 칸 크기, 큰 그림에서의 가운데 */
 
     fill_round(dc, CARD_X, CARD_Y, CARD_W, CARD_H, 22, C_CARD, C_LINE);
 
@@ -608,7 +724,9 @@ static void paint_cards(HDC dc)
         case 0:
             snprintf(value, sizeof value, "%s", ball_name(r->first_target));
             snprintf(sub, sizeof sub, "수구(%s)로 먼저 맞힐 공", ball_name(a->cue));
-            draw_ball(dc, icx, cy, 30, r->first_target);
+            big = smooth_begin(&sm, dc, icx - box / 2, cy - box / 2, box, box, C_CARD);
+            draw_ball_k(big, c, c, 30 * SS, r->first_target, SS);
+            smooth_end(&sm, dc);
             break;
         case 1:
             if (r->hit_side == 0 || r->thickness > 0.94)
@@ -617,7 +735,9 @@ static void paint_cards(HDC dc)
                 snprintf(value, sizeof value, "%s %s", r->hit_side < 0 ? "왼쪽" : "오른쪽",
                          shot_thickness_text(r->thickness));
             snprintf(sub, sizeof sub, "목적구와 %.0f%% 겹치게", r->thickness * 100.0);
-            icon_thickness(dc, icx, cy, r);
+            big = smooth_begin(&sm, dc, icx - box / 2, cy - box / 2, box, box, C_CARD);
+            icon_thickness(big, c, c, SS, r);
+            smooth_end(&sm, dc);
             break;
         case 2: {
             char *cut;
@@ -625,13 +745,17 @@ static void paint_cards(HDC dc)
             cut = strstr(value, " (");        /* "(왼쪽 회전)" 부분은 회전 칸에서 보여 준다 */
             if (cut != NULL) *cut = '\0';
             snprintf(sub, sizeof sub, "수구 정면을 시계로 봤을 때");
-            icon_tip(dc, icx, cy, &r->shot);
+            big = smooth_begin(&sm, dc, icx - box / 2, cy - box / 2, box, box, C_CARD);
+            icon_tip(big, c, c, SS, &r->shot);
+            smooth_end(&sm, dc);
             break;
         }
         case 3:
             rotation_words(&r->shot, value, sizeof value);
             snprintf(sub, sizeof sub, "%s", rotation_hint(&r->shot));
-            icon_spin(dc, icx, cy, &r->shot);
+            big = smooth_begin(&sm, dc, icx - box / 2, cy - box / 2, box, box, C_CARD);
+            icon_spin(big, c, c, SS, &r->shot);
+            smooth_end(&sm, dc);
             break;
         case 4:
             snprintf(value, sizeof value, "%d / 10", r->power_level);
@@ -648,8 +772,12 @@ static void paint_cards(HDC dc)
 
 static void paint_header(HDC dc)
 {
+    Smooth sm;
+    HDC big;
     fill_rect(dc, 0, 0, CLIENT_W, HEAD_H, C_NAVY);
-    draw_ball(dc, 32, HEAD_H / 2, 11, BALL_RED1);
+    big = smooth_begin(&sm, dc, 18, HEAD_H / 2 - 14, 28, 28, C_NAVY);
+    draw_ball_k(big, 14 * SS, 14 * SS, 11 * SS, BALL_RED1, SS);
+    smooth_end(&sm, dc);
     text_w(dc, 54, 14, L"CueRater  —  4구 샷 추천", g_font_title, RGB(255, 255, 255));
 }
 
@@ -684,8 +812,17 @@ static void paint_legend(HDC dc)
     SelectObject(dc, old); DeleteObject(pen);
     text_w(dc, TBL_X + 496, y - 10, L"고스트볼: 맞는 순간 수구 자리", g_font_small, C_GRAY);
 
-    circle(dc, TBL_X + 730, y, 8, -1, C_GREEN, 2);
-    text_w(dc, TBL_X + 746, y - 10, L"초록 테두리: 수구", g_font_small, C_GRAY);
+    {
+        RECT b;
+        HGDIOBJ old_font;
+        b.left = TBL_X + 730; b.top = y - 11; b.right = b.left + 46; b.bottom = y + 11;
+        fill_round(dc, b.left, b.top, 46, 22, 22, C_CUE, C_CUE);
+        old_font = SelectObject(dc, g_font_small);
+        SetTextColor(dc, RGB(255, 255, 255));
+        DrawTextW(dc, L"수구", -1, &b, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, old_font);
+        text_w(dc, TBL_X + 784, y - 10, L"지금 칠 공", g_font_small, C_GRAY);
+    }
 }
 
 static void paint_all(HWND hwnd, HDC dc)
@@ -709,8 +846,10 @@ static void paint_all(HWND hwnd, HDC dc)
         const Recommendation *r = &a->rec[g_sel];
         snprintf(info, sizeof info, "추천 %d / %d   ·   방향 %.1f°   ·   성공 폭 ±%.1f°   ·   쿠션 %d회",
                  g_sel + 1, a->rec_count, r->shot.angle_deg, r->margin_deg * 0.5, r->cushions);
-    } else if (a->has_homography) {
+    } else if (g_analyzed && a->has_homography) {
         snprintf(info, sizeof info, "득점 가능한 샷이 없습니다");
+    } else if (a->has_homography) {
+        snprintf(info, sizeof info, "[분석]을 누르면 %s 기준 추천 샷이 나옵니다", ball_name(a->cue));
     } else {
         snprintf(info, sizeof info, "모서리를 확인한 뒤 [분석]을 누르면 추천 샷이 나옵니다");
     }
@@ -756,9 +895,18 @@ static void draw_button(const DRAWITEMSTRUCT *d)
         border = top_row ? C_NAVY2 : C_LINE;
         ink = top_row ? RGB(120, 132, 170) : RGB(184, 188, 200);
     }
+    if (id == ID_CUE && !disabled)
+        border = C_CUE;                                  /* 수구 버튼은 "수구" 표시와 같은 초록 테두리 */
     fill_rect(dc, 0, 0, w, h, top_row ? C_NAVY : C_BG);   /* 둥근 모서리 바깥 */
     fill_round(dc, 0, 0, w, h, 12, fill, border);
 
+    if (id == ID_CUE) {   /* 지금 수구를 공 그림으로 보여 준다 */
+        Smooth sm;
+        HDC big = smooth_begin(&sm, dc, 12, h / 2 - 10, 20, 20, fill);
+        draw_ball_k(big, 10 * SS, 10 * SS, 8 * SS, g_app->cue, SS);
+        smooth_end(&sm, dc);
+        rc.left += 26;
+    }
     GetWindowTextW(d->hwndItem, text, 64);
     SelectObject(dc, g_font_btn);
     SetBkMode(dc, TRANSPARENT);
@@ -777,6 +925,9 @@ static void update_buttons(void)
     EnableWindow(g_buttons[ID_SAVE - ID_OPEN], has_result);
     SetWindowTextW(g_buttons[ID_VIEW - ID_OPEN],
                    g_view == VIEW_RESULT ? L"사진 보기" : L"결과 보기");
+    SetWindowTextW(g_buttons[ID_CUE - ID_OPEN],
+                   a->cue == BALL_WHITE ? L"수구: 흰공" : L"수구: 노란공");
+    InvalidateRect(g_buttons[ID_CUE - ID_OPEN], NULL, FALSE);
     if (!has_result)
         g_view = VIEW_PHOTO;
 }
@@ -788,6 +939,7 @@ static void refresh_photo(void)
     dib_build(&g_photo_dib, &g_app->photo);
     g_view = VIEW_PHOTO;
     g_sel = 0;
+    g_analyzed = 0;
 }
 
 /* 추천 i 번을 고르고 그 경로를 다시 계산 */
@@ -836,6 +988,7 @@ static void on_analyze(HWND hwnd)
     UpdateWindow(hwnd);
     g_clicking = 0;
     app_analyze(g_app);
+    g_analyzed = 1;
     g_sel = 0;
     g_view = g_app->has_homography ? VIEW_RESULT : VIEW_PHOTO;
     SetCursor(old);
@@ -926,12 +1079,14 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             L"사진 열기", L"자동 모서리", L"모서리 찍기", L"긴쿠션 바꾸기", L"수구 바꾸기", L"분석",
             L"◀  이전 추천", L"다음 추천  ▶", L"결과 보기", L"result.bmp 저장"
         };
-        int i;
+        static const int top_w[6] = { 98, 106, 106, 118, 140, 90 };   /* 머리줄 버튼 너비 */
+        int i, top_x = CLIENT_W - 16 - (98 + 106 + 106 + 118 + 140 + 90) - 5 * 8;
         for (i = 0; i < 10; i++) {
             int x, y, w, h;
             if (i < 6) {   /* 머리줄 오른쪽 */
-                w = 106; h = 36;
-                x = CLIENT_W - 16 - 6 * w - 5 * 8 + i * (w + 8);
+                w = top_w[i]; h = 36;
+                x = top_x;
+                top_x += w + 8;
                 y = (HEAD_H - h) / 2;
             } else {       /* 당구대 그림 아래 */
                 w = 176; h = 44;
@@ -978,6 +1133,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_app->path_count = 0;
             g_app->target_path_count = 0;
             g_sel = 0;
+            g_analyzed = 0;
             snprintf(g_app->message, sizeof g_app->message, "수구를 %s(으)로 바꿨습니다. [분석]을 눌러 주세요.",
                      g_app->cue == BALL_WHITE ? "흰공" : "노란공");
             break;
