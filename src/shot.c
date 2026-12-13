@@ -488,6 +488,50 @@ int shot_solve(const Table *t, const Point pos[BALL_COUNT], int cue,
 
 /* ================= 결과 표시용 글 ================= */
 
+/* 빈 당구대에서 짧은 쿠션 앞에 둔 공을 긴 쪽으로 정면(무회전) 쳤을 때
+ * 멈출 때까지 굴러가는 거리 (m). 쿠션에 튕겨도 계속 센다. */
+static double roll_distance(const Table *t, double speed)
+{
+    SimBall b;
+    Shot s;
+    double dist = 0.0;
+    int step, max_steps = (int)(SIM_MAX_TIME / SIM_DT);
+
+    memset(&b, 0, sizeof b);
+    memset(&s, 0, sizeof s);
+    b.x = t->ball_radius * 2.0;   /* 짧은 쿠션 앞에서 긴 쪽으로 친다 */
+    b.y = t->width / 2.0;
+    s.speed = speed;
+    strike(&b, t, &s);
+    for (step = 0; step < max_steps && ball_is_moving(&b, t->ball_radius); step++) {
+        dist += hypot(b.vx, b.vy) * SIM_DT;
+        ball_step(&b, t, SIM_DT);
+        handle_cushions(&b, t);
+    }
+    return dist;
+}
+
+/* 세기 비유 1: 빈 당구대에서 긴 쪽으로 정면으로 치면 어디까지 가는지 (시뮬레이션으로 잰다) */
+const char *shot_roll_feel(const Table *t, double speed)
+{
+    double lengths = roll_distance(t, speed) / t->length;   /* 당구대 긴 쪽 길이의 몇 배 */
+    if (lengths < 0.5) return "빈 당구대 절반도 못 갈 힘";
+    if (lengths < 1.0) return "빈 당구대 끝 쿠션까지 갈 힘";
+    if (lengths < 1.5) return "끝 쿠션 맞고 조금 돌아올 힘";
+    if (lengths < 2.0) return "끝 쿠션 맞고 가운데까지 올 힘";
+    return "끝 쿠션 맞고 한 번 왕복할 힘";
+}
+
+/* 세기 비유 2: 공이 처음 나가는 빠르기를 사람 걸음과 비교 (걷기 약 1.4 m/s, 달리기 약 4 m/s) */
+const char *shot_speed_feel(double speed)
+{
+    if (speed < 1.0) return "천천히 걷는 빠르기";
+    if (speed < 1.6) return "보통 걸음 빠르기";
+    if (speed < 2.4) return "빠른 걸음 빠르기";
+    if (speed < 3.8) return "가볍게 뛰는 빠르기";
+    return "달리기 빠르기";
+}
+
 int shot_power_level(double speed)
 {
     int lv = (int)floor(speed / 0.5 + 0.5);   /* 0.5 m/s 당 1단계 */

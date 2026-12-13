@@ -2,7 +2,7 @@
  * app.c — 전체 흐름
  * 담당: 이찬민
  *
- *   사진(BMP) ──► 모서리 4개 (자동 or 직접 찍기)          bmp.c, table.c
+ *   사진(BMP) ──► 모서리 4개 (자동, 또는 --corners 입력) bmp.c, table.c
  *            ──► 원근 보정: 위에서 본 영상 만들기          perspective.c
  *            ──► 공 4개 위치 찾기                          ball.c
  *            ──► 샷 추천 (두께·당점·세기)                  shot.c
@@ -53,11 +53,11 @@ int app_load_photo(App *app, const char *path)
     image_free(&app->photo);
     app->corner_count = 0;
 
-    err = bmp_load(path, &app->photo);
+    err = image_load(path, &app->photo);
     if (err != 0) {
         snprintf(app->message, sizeof app->message,
-                 err == -3 ? "지원하지 않는 BMP 형식입니다 (24/32비트 무압축만 가능)."
-                           : "사진을 열 수 없습니다. BMP 파일인지 확인해 주세요.");
+                 err == -3 ? "지원하지 않는 그림 형식입니다."
+                           : "사진을 열 수 없습니다. BMP, JPG, PNG 파일인지 확인해 주세요.");
         return -1;
     }
     app_auto_corners(app);
@@ -75,7 +75,7 @@ int app_auto_corners(App *app)
         table_find_corners(&app->photo, cloth, app->corners) != 0) {
         app->corner_count = 0;
         snprintf(app->message, sizeof app->message,
-                 "당구대를 자동으로 못 찾았습니다. [모서리 찍기]로 4곳을 직접 찍어 주세요.");
+                 "당구대를 자동으로 못 찾았습니다. 당구대 전체가 나오게 다시 찍어 주세요.");
         return -1;
     }
     app->corner_count = 4;
@@ -90,12 +90,12 @@ int app_auto_corners(App *app)
                 edge = 1;
         if (edge) {
             snprintf(app->message, sizeof app->message,
-                     "주의: 당구대가 사진 밖으로 잘렸습니다. 전체가 나오게 다시 찍거나 [모서리 찍기]로 직접 찍어 주세요.");
+                     "주의: 당구대가 사진 밖으로 잘렸습니다. 결과가 틀릴 수 있으니 전체가 나오게 다시 찍어 주세요.");
             return 1;
         }
     }
     snprintf(app->message, sizeof app->message,
-             "모서리를 자동으로 찾았습니다. 맞으면 [분석], 틀리면 [모서리 찍기].");
+             "사진을 열었습니다. 수구를 고르고 [분석]을 눌러 주세요.");
     return 0;
 }
 
@@ -109,21 +109,6 @@ void app_set_corners(App *app, const Point clicked[4])
     app->corner_count = 4;
     app->corners_outer = 0;
     snprintf(app->message, sizeof app->message, "모서리 4개 입력 완료. [분석]을 눌러 주세요.");
-}
-
-void app_rotate_corners(App *app)
-{
-    Point first;
-    if (app->corner_count != 4)
-        return;
-    clear_results(app);
-    first = app->corners[0];
-    app->corners[0] = app->corners[1];
-    app->corners[1] = app->corners[2];
-    app->corners[2] = app->corners[3];
-    app->corners[3] = first;
-    snprintf(app->message, sizeof app->message,
-             "긴 쿠션 방향을 바꿨습니다 (1→2 가 긴 쿠션). [분석]을 눌러 주세요.");
 }
 
 int app_analyze(App *app)
@@ -226,11 +211,12 @@ void app_result_text(const App *app, char *buf, int size)
                         "  목적구: %s\n"
                         "  두께: %s (%.0f%%), 목적구의 %s\n"
                         "  당점: %s\n"
-                        "  세기: %d / 10 (초속 %.1f m/s)\n"
+                        "  세기: %d / 10 (초속 %.1f m/s, %s, %s)\n"
                         "  방향: %.1f도 (오차 ±%.1f도까지 OK), 쿠션 %d회\n",
                         i + 1, ball_name(r->first_target),
                         shot_thickness_text(r->thickness), r->thickness * 100.0, side,
-                        tip, r->power_level, r->shot.speed,
+                        tip, r->power_level, r->shot.speed, shot_speed_feel(r->shot.speed),
+                        shot_roll_feel(&app->table, r->shot.speed),
                         r->shot.angle_deg, r->margin_deg * 0.5, r->cushions);
     }
 }

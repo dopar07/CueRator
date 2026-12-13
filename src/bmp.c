@@ -9,7 +9,8 @@
  *   28 픽셀당 비트 수 (2바이트), 30 압축 방식 (4바이트, 0 = 없음)
  *   한 줄은 4바이트 배수가 되도록 뒤에 0을 채운다. 색 순서는 B, G, R.
  *
- * 휴대폰 사진(JPG)은 그림판에서 "다른 이름으로 저장 → BMP"로 바꿔서 쓴다.
+ * 휴대폰 사진(JPG, PNG)은 윈도우에 기본으로 들어 있는 GDI+ 로 읽는다 (image_load).
+ * 다른 운영체제에서는 BMP 만 읽는다.
  */
 #include "bmp.h"
 
@@ -188,4 +189,134 @@ int bmp_save(const char *path, const Image *img)
     free(row);
     fclose(fp);
     return 0;
+}
+
+/* ================= JPG / PNG 읽기 (윈도우 GDI+) =================
+ * GDI+ 는 윈도우에 기본으로 들어 있는 그림 읽기 기능이라 따로 설치할 것이 없다.
+ * 공식 헤더(gdiplus.h)는 C++ 전용이어서, C 에서 쓸 함수 몇 개만 여기서 직접 선언한다.
+ * 함수가 돌려주는 값 0 = 성공. */
+#ifdef _WIN32
+#ifdef _MSC_VER
+#pragma comment(lib, "gdiplus.lib")
+#endif
+
+typedef struct {
+    UINT32 version;              /* 1 */
+    void *debug_callback;
+    BOOL no_background_thread;
+    BOOL no_external_codecs;
+} GpStartupInput;
+
+typedef struct {
+    INT x, y, width, height;
+} GpRect;
+
+typedef struct {
+    UINT width, height;
+    INT stride;                  /* 한 줄의 바이트 수 */
+    INT pixel_format;
+    void *scan0;                 /* 첫 줄 주소 */
+    UINT_PTR reserved;
+} GpBitmapData;
+
+typedef struct {
+    ULONG id;
+    ULONG length;
+    WORD type;
+    void *value;
+} GpPropertyItem;
+
+int  WINAPI GdiplusStartup(ULONG_PTR *token, const GpStartupInput *input, void *output);
+void WINAPI GdiplusShutdown(ULONG_PTR token);
+int  WINAPI GdipCreateBitmapFromFile(const WCHAR *filename, void **bitmap);
+int  WINAPI GdipDisposeImage(void *image);
+int  WINAPI GdipGetImageWidth(void *image, UINT *width);
+int  WINAPI GdipGetImageHeight(void *image, UINT *height);
+int  WINAPI GdipGetPropertyItemSize(void *image, ULONG id, UINT *size);
+int  WINAPI GdipGetPropertyItem(void *image, ULONG id, UINT size, GpPropertyItem *item);
+int  WINAPI GdipImageRotateFlip(void *image, int type);
+int  WINAPI GdipBitmapLockBits(void *bitmap, const GpRect *rect, UINT flags, INT format, GpBitmapData *data);
+int  WINAPI GdipBitmapUnlockBits(void *bitmap, GpBitmapData *data);
+
+#define GP_LOCK_READ        1
+#define GP_FORMAT_24BPP_RGB 0x00021808   /* 픽셀당 3바이트, 메모리에는 B, G, R 순서 */
+#define GP_TAG_ORIENTATION  0x0112       /* EXIF "사진 방향" */
+
+/* 휴대폰은 사진을 돌리지 않고 "몇 도 돌려서 보라"는 값만 EXIF 에 적는다 → 그 방향대로 세운다 */
+static void fix_orientation(void *bmp)
+{
+    UINT size = 0;
+    GpPropertyItem *item;
+    if (GdipGetPropertyItemSize(bmp, GP_TAG_ORIENTATION, &size) != 0 || size == 0)
+        return;
+    item = (GpPropertyItem *)malloc(size);
+    if (item == NULL)
+        return;
+    if (GdipGetPropertyItem(bmp, GP_TAG_ORIENTATION, size, item) == 0 && item->value != NULL) {
+        int o = *(const unsigned short *)item->value;
+        if (o == 3) GdipImageRotateFlip(bmp, 2);        /* 180도 */
+        else if (o == 6) GdipImageRotateFlip(bmp, 1);   /* 시계 방향 90도 */
+        else if (o == 8) GdipImageRotateFlip(bmp, 3);   /* 시계 방향 270도 */
+    }
+    free(item);
+}
+
+static int load_with_gdiplus(const char *path, Image *img)
+{
+    wchar_t wpath[1024];
+    GpStartupInput input;
+    ULONG_PTR token;
+    void *bmp = NULL;
+    UINT w = 0, h = 0;
+    GpRect rect;
+    GpBitmapData data;
+    int result = -2, x, y;
+
+    img->pixels = NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, 1024) == 0)
+        return -1;
+    memset(&input, 0, sizeof input);
+    input.version = 1;
+    if (GdiplusStartup(&token, &input, NULL) != 0)
+        return -3;
+
+    if (GdipCreateBitmapFromFile(wpath, &bmp) == 0) {   /* 실패 = 파일이 없거나 그림이 아님 */
+        fix_orientation(bmp);
+        GdipGetImageWidth(bmp, &w);
+        GdipGetImageHeight(bmp, &h);
+        rect.x = 0; rect.y = 0; rect.width = (INT)w; rect.height = (INT)h;
+        if (w > 0 && h > 0 &&
+            GdipBitmapLockBits(bmp, &rect, GP_LOCK_READ, GP_FORMAT_24BPP_RGB, &data) == 0) {
+            if (image_create(img, (int)w, (int)h) == 0) {
+                for (y = 0; y < (int)h; y++) {
+                    const unsigned char *row = (const unsigned char *)data.scan0 + (ptrdiff_t)y * data.stride;
+                    for (x = 0; x < (int)w; x++) {
+                        unsigned char *dst = image_at(img, x, y);
+                        dst[0] = row[x * 3 + 2];   /* B,G,R → R,G,B */
+                        dst[1] = row[x * 3 + 1];
+                        dst[2] = row[x * 3 + 0];
+                    }
+                }
+                result = 0;
+            } else {
+                result = -1;
+            }
+            GdipBitmapUnlockBits(bmp, &data);
+        }
+        GdipDisposeImage(bmp);
+    }
+    GdiplusShutdown(token);
+    return result;
+}
+#endif /* _WIN32 */
+
+/* 사진 읽기: BMP 는 직접 읽고, 윈도우에서는 JPG·PNG 도 읽는다 */
+int image_load(const char *path, Image *img)
+{
+    int err = bmp_load(path, img);
+#ifdef _WIN32
+    if (err == -2 || err == -3)   /* BMP 가 아니거나, BMP 지만 압축된 형식 */
+        err = load_with_gdiplus(path, img);
+#endif
+    return err;
 }

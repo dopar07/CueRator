@@ -5,10 +5,10 @@ chcp 65001 > nul
 set SRC=src\bmp.c src\table.c src\perspective.c src\ball.c src\shot.c src\app.c
 set OPT=-std=c99 -O2 -Wall -Wextra
 
-gcc %OPT% -o cuerater.exe %SRC% src\main.c src\gui.c -lgdi32 -lcomdlg32 -lm
+gcc %OPT% -o cuerater.exe %SRC% src\main.c src\gui.c -lgdi32 -lcomdlg32 -lgdiplus -lm
 if errorlevel 1 goto fail
 
-gcc %OPT% -o test_all.exe %SRC% tests\test_all.c -lm
+gcc %OPT% -o test_all.exe %SRC% tests\test_all.c -lgdiplus -lm
 if errorlevel 1 goto fail
 
 echo.

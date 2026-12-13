@@ -31,6 +31,10 @@ int shot_simulate(const Table *t, const Point pos[BALL_COUNT], int cue,
 int shot_solve(const Table *t, const Point pos[BALL_COUNT], int cue,
                Recommendation *out, int max_out);
 
+/* 세기를 어림잡게 하는 비유 (UTF-8 글) */
+const char *shot_roll_feel(const Table *t, double speed);   /* 예: "끝 쿠션 맞고 조금 돌아올 힘" */
+const char *shot_speed_feel(double speed);                   /* 예: "빠른 걸음 빠르기" */
+
 /* 결과를 사람이 읽는 말로 */
 int shot_power_level(double speed);
 const char *shot_thickness_text(double thickness);

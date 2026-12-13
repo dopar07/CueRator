@@ -3,14 +3,14 @@
  * 담당: 김민재 (화면 디자인 정리: 이찬민)
  *
  * 화면 구성 (제안 발표 "결과 화면" 예상 화면을 따라 만듦)
- *   ┌ 남색 머리줄: 제목 | 사진 열기 · 자동 모서리 · 모서리 찍기 · 긴쿠션 바꾸기 · 수구 바꾸기 · 분석 ┐
+ *   ┌ 남색 머리줄: 제목 | 사진 열기 · 수구 [흰공][노란공] · 분석 ┐   (사진 열기 → 수구 고르기 → 분석)
  *   │ 왼쪽: 당구대 그림 (위에서 본 모습) + 수구 경로 + 고스트볼     │ 오른쪽: 카드 5칸          │
  *   │       [사진 보기]를 누르면 원본 사진 + 모서리 + 찾은 공      │  목적구 / 두께 / 당점 /   │
  *   │ 추천 번호 · 방향 · 쿠션 수                                    │  회전 / 세기              │
  *   │ [◀ 이전 추천] [다음 추천 ▶] [사진 보기] [result.bmp 저장]    │                           │
  *   └ 상태 메시지                                                                                ┘
  *
- * 모서리 찍기: 사진에서 시계 방향으로 4곳. 1번→2번은 긴 쿠션 (쿠션 코가 만나는 모서리).
+ * 모서리는 사진을 열 때 자동으로 찾는다. 사진에서 더 길어 보이는 쪽을 긴 쿠션으로 본다.
  * 한글을 쓰기 위해 W(유니코드) 함수를 쓴다.
  * 버튼은 BS_OWNERDRAW 로 만들어 WM_DRAWITEM 에서 직접 그린다 (둥근 모양, 색).
  */
@@ -39,15 +39,13 @@
 
 /* 버튼 번호 (위 줄 101~106, 아래 줄 107~110) */
 #define ID_OPEN     101
-#define ID_AUTO     102
-#define ID_CLICK    103
-#define ID_ROTATE   104
-#define ID_CUE      105
+#define ID_CUE      105      /* 수구 = 흰공 */
 #define ID_ANALYZE  106
 #define ID_PREV     107
 #define ID_NEXT     108
 #define ID_VIEW     109
 #define ID_SAVE     110
+#define ID_CUE_Y    111      /* 수구 = 노란공 */
 
 /* 화면 배치 (창 안쪽 크기 기준, 픽셀) */
 #define CLIENT_W  1364
@@ -83,8 +81,8 @@
 #define C_ORANGE  RGB(246, 150, 52)
 #define C_CUE     RGB(18, 176, 96)
 
-#define VIEW_PHOTO  0
-#define VIEW_RESULT 1
+#define VIEW_PHOTO  0   /* 찍은 사진 + 추천 경로 (기본) */
+#define VIEW_TOP    1   /* 위에서 본 당구대 그림 */
 
 /* 화면에 그리기 위해 Image 를 윈도우 비트맵 형식(BGR, 줄마다 4바이트 맞춤)으로 바꿔 둔 것 */
 typedef struct {
@@ -96,13 +94,10 @@ typedef struct {
 static App *g_app;
 static HFONT g_font_title, g_font_btn, g_font_text, g_font_small, g_font_label, g_font_value;
 static DibCache g_photo_dib;
-static int g_view = VIEW_PHOTO;   /* 왼쪽 상자에 사진 / 결과 중 무엇을 보여 줄지 */
+static int g_view = VIEW_PHOTO;   /* 왼쪽 상자에 사진 / 위에서 본 그림 중 무엇을 보여 줄지 */
 static int g_sel = 0;             /* 지금 보고 있는 추천 번호 (0부터) */
 static int g_analyzed = 0;        /* 지금 상태로 [분석]을 했는지 (수구·모서리를 바꾸면 0) */
-static int g_clicking = 0;
-static Point g_clicks[4];
-static int g_click_count = 0;
-static HWND g_buttons[10];
+static HWND g_buttons[12];   /* 번호 - ID_OPEN 자리에 둔다 */
 
 /* ---------- 도우미 ---------- */
 
@@ -153,31 +148,71 @@ static void dib_build(DibCache *d, const Image *img)
     d->info.bmiHeader.biCompression = BI_RGB;
 }
 
-/* 그림을 상자 안에 비율 유지하며 맞출 때의 배율과 위치 */
-static void fit_box(int img_w, int img_h, int bx, int by, int bw, int bh,
-                    double *scale, int *ox, int *oy)
+/* 사진을 상자에 맞출 때의 위치와 배율: 화면 x = ox + 사진 x * s */
+typedef struct {
+    double ox, oy, s;
+    int sx, sy, sw, sh;    /* 사진에서 보여 줄 부분 (픽셀) */
+} PhotoMap;
+
+/* 모서리를 찾았으면 당구대 둘레만 잘라서 크게 보여 준다 (공이 작게 보이지 않게) */
+static PhotoMap photo_map(int bx, int by, int bw, int bh)
 {
-    double sx = (double)bw / img_w, sy = (double)bh / img_h;
-    *scale = sx < sy ? sx : sy;
-    *ox = bx + (int)((bw - img_w * *scale) / 2);
-    *oy = by + (int)((bh - img_h * *scale) / 2);
+    const App *a = g_app;
+    PhotoMap m;
+    double x0 = 0, y0 = 0, x1 = a->photo.width, y1 = a->photo.height, sx, sy;
+    int i;
+
+    if (a->corner_count == 4) {
+        double pad;
+        x0 = x1 = a->corners[0].x;
+        y0 = y1 = a->corners[0].y;
+        for (i = 1; i < 4; i++) {
+            if (a->corners[i].x < x0) x0 = a->corners[i].x;
+            if (a->corners[i].x > x1) x1 = a->corners[i].x;
+            if (a->corners[i].y < y0) y0 = a->corners[i].y;
+            if (a->corners[i].y > y1) y1 = a->corners[i].y;
+        }
+        pad = 0.08 * (x1 - x0 > y1 - y0 ? x1 - x0 : y1 - y0);
+        x0 -= pad; y0 -= pad; x1 += pad; y1 += pad;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > a->photo.width) x1 = a->photo.width;
+        if (y1 > a->photo.height) y1 = a->photo.height;
+    }
+    m.sx = (int)x0;
+    m.sy = (int)y0;
+    m.sw = (int)(x1 - x0);
+    m.sh = (int)(y1 - y0);
+    sx = (double)bw / m.sw;
+    sy = (double)bh / m.sh;
+    m.s = sx < sy ? sx : sy;
+    m.ox = bx + (bw - m.sw * m.s) / 2 - m.sx * m.s;
+    m.oy = by + (bh - m.sh * m.s) / 2 - m.sy * m.s;
+    return m;
 }
 
-/* 사진 상자: 둘레에 8픽셀 여백 */
-static void photo_fit(double *s, int *ox, int *oy)
+static POINT photo_to_screen(const PhotoMap *m, Point p)
 {
-    fit_box(g_app->photo.width, g_app->photo.height, TBL_X + 8, TBL_Y + 8, TBL_W - 16, TBL_H - 16,
-            s, ox, oy);
+    POINT q;
+    q.x = (LONG)floor(m->ox + p.x * m->s + 0.5);
+    q.y = (LONG)floor(m->oy + p.y * m->s + 0.5);
+    return q;
 }
 
-static void draw_dib(HDC dc, const DibCache *d, int x, int y, double scale)
+/* 당구대 위의 점 → 사진 속 위치 → 화면 */
+static POINT table_to_photo_screen(const PhotoMap *m, Point t)
 {
-    if (d->bits == NULL)
-        return;
-    SetStretchBltMode(dc, HALFTONE);
-    SetBrushOrgEx(dc, 0, 0, NULL);
-    StretchDIBits(dc, x, y, (int)(d->width * scale), (int)(d->height * scale),
-                  0, 0, d->width, d->height, d->bits, &d->info, DIB_RGB_COLORS, SRCCOPY);
+    return photo_to_screen(m, homography_apply(&g_app->table_to_photo, t));
+}
+
+/* 당구대 위 t 자리에서 길이 len_m (m) 이 화면에서 몇 픽셀인지. 멀리 있을수록 작다 */
+static int photo_length(const PhotoMap *m, Point t, double len_m)
+{
+    Point p = homography_apply(&g_app->table_to_photo, t), q;
+    q.x = t.x + len_m;
+    q.y = t.y;
+    q = homography_apply(&g_app->table_to_photo, q);
+    return (int)(hypot(q.x - p.x, q.y - p.y) * m->s + 0.5);
 }
 
 /* 사진 위 표시용 공 색 (밝은 원) */
@@ -515,67 +550,189 @@ static void paint_table(HDC dc, int bx, int by, int bw, int bh)
     draw_table_labels(dc, &m1);
 }
 
-/* ---------- 왼쪽: 원본 사진 (모서리 확인/찍기용) ---------- */
+/* ---------- 왼쪽: 찍은 사진 + 추천 경로 ---------- */
+
+#define C_PANEL RGB(34, 38, 50)
+
+/* 경로를 사진 위 화면 점으로 (앞 점과 너무 가까운 점은 건너뜀) */
+static int photo_path(const PhotoMap *m, const Point *src, int from, int to, POINT *out, int k)
+{
+    int i, n = 0;
+    for (i = from; i <= to; i++) {
+        POINT q = table_to_photo_screen(m, src[i]);
+        if (n > 0 && i < to && hypot(q.x - out[n - 1].x, q.y - out[n - 1].y) < 2.5 * k)
+            continue;
+        out[n++] = q;
+    }
+    return n;
+}
+
+/* 사진 속 공에 두르는 고리의 반지름 */
+static int photo_ring(const PhotoMap *m, int id, int k)
+{
+    return photo_length(m, g_app->balls[id], g_app->table.ball_radius * 1.5) + 2 * k;
+}
+
+/* 사진 위 "수구" 표시 칸 (수구 고리 바로 위) */
+static RECT photo_badge(const PhotoMap *m, int k)
+{
+    RECT b;
+    POINT q = table_to_photo_screen(m, g_app->balls[g_app->cue]);
+    int top = q.y - photo_ring(m, g_app->cue, k) - 5 * k - 8 * k - 24 * k;
+    b.left = q.x - 25 * k;
+    b.right = b.left + 50 * k;
+    b.top = top;
+    b.bottom = top + 24 * k;
+    return b;
+}
+
+/* 빨간공 번호 동그라미의 가운데 (공 오른쪽 위) */
+static POINT photo_red_tag(const PhotoMap *m, int id, int k)
+{
+    POINT q = table_to_photo_screen(m, g_app->balls[id]);
+    int d = (int)(photo_ring(m, id, k) * 0.75) + 9 * k;
+    q.x += d;
+    q.y -= d;
+    return q;
+}
+
+/* 사진 위의 그림 부분 (k 배 크기 좌표로 그린다) */
+static void draw_photo_shapes(HDC dc, const PhotoMap *m, int k)
+{
+    static POINT pts[MAX_PATH_POINTS];
+    const App *a = g_app;
+    double R = a->table.ball_radius;
+    COLORREF white = RGB(255, 255, 255);
+    int i, n, g;
+
+    /* 사진 (보여 줄 부분만). 위에서부터 저장한 그림이라 원본 y 는 아래에서부터 잰다 */
+    SetStretchBltMode(dc, HALFTONE);
+    SetBrushOrgEx(dc, 0, 0, NULL);
+    StretchDIBits(dc, (int)(m->ox + m->sx * m->s), (int)(m->oy + m->sy * m->s),
+                  (int)(m->sw * m->s), (int)(m->sh * m->s),
+                  m->sx, g_photo_dib.height - m->sy - m->sh, m->sw, m->sh,
+                  g_photo_dib.bits, &g_photo_dib.info, DIB_RGB_COLORS, SRCCOPY);
+
+    /* 자동으로 찾은 당구대 테두리 */
+    if (a->corner_count == 4) {
+        POINT c[5];
+        for (i = 0; i < 4; i++)
+            c[i] = photo_to_screen(m, a->corners[i]);
+        c[4] = c[0];
+        path_line(dc, c, 5, (a->rec_count > 0 ? 1 : 2) * k, C_GREEN, 0);
+    }
+    if (!a->has_homography)
+        return;
+
+    /* 추천 경로: 목적구 = 주황 실선, 수구 = 맞기 전 점선 / 고스트볼 / 맞은 뒤 실선 */
+    if (a->rec_count > 0 && a->target_path_count > 1) {
+        n = photo_path(m, a->target_path, 0, a->target_path_count - 1, pts, k);
+        path_line(dc, pts, n, 3 * k, C_ORANGE, 0);
+        circle(dc, pts[n - 1].x, pts[n - 1].y,
+               photo_length(m, a->target_path[a->target_path_count - 1], R), -1, C_ORANGE, 2 * k);
+    }
+    if (a->rec_count > 0 && a->path_count > 1) {
+        g = ghost_index();
+        if (g < 0) g = 0;
+        if (g > 0) {
+            n = photo_path(m, a->path, 0, g, pts, k);
+            path_line(dc, pts, n, 3 * k, white, 1);
+        }
+        n = photo_path(m, a->path, g, a->path_count - 1, pts, k);
+        path_line(dc, pts, n, 3 * k, white, 0);
+        circle(dc, pts[n - 1].x, pts[n - 1].y, photo_length(m, a->path[a->path_count - 1], R), -1,
+               RGB(225, 232, 255), 2 * k);
+        if (g > 0) {
+            POINT gp = table_to_photo_screen(m, a->path[g]);
+            int r = photo_length(m, a->path[g], R);
+            HPEN pen = thick_pen(2 * k, white, 1);
+            HGDIOBJ op = SelectObject(dc, pen), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            Ellipse(dc, gp.x - r, gp.y - r, gp.x + r, gp.y + r);
+            SelectObject(dc, ob);
+            SelectObject(dc, op);
+            DeleteObject(pen);
+        }
+    }
+
+    /* 찾은 공에 고리. 수구는 초록 고리 + "수구" 표시, 빨간공은 번호 동그라미 */
+    for (i = 0; i < BALL_COUNT; i++) {
+        POINT q;
+        int r;
+        if (!a->ball_found[i]) continue;
+        q = table_to_photo_screen(m, a->balls[i]);
+        r = photo_ring(m, i, k);
+        circle(dc, q.x, q.y, r, -1, mark_color(i), 2 * k);
+        if (i == a->cue)
+            circle(dc, q.x, q.y, r + 5 * k, -1, C_CUE, 3 * k);
+        if (i == BALL_RED1 || i == BALL_RED2) {
+            POINT t = photo_red_tag(m, i, k);
+            circle(dc, t.x, t.y, 11 * k, (long)ball_fill(i), RGB(255, 255, 255), k);
+        }
+    }
+    if (a->ball_found[a->cue]) {
+        RECT b = photo_badge(m, k);
+        fill_round(dc, b.left, b.top, b.right - b.left, b.bottom - b.top, b.bottom - b.top, C_CUE, C_CUE);
+    }
+}
+
+/* 사진 위 글씨 (원래 크기로) */
+static void draw_photo_labels(HDC dc, const PhotoMap *m)
+{
+    const App *a = g_app;
+    HGDIOBJ old;
+    int i;
+
+    /* 모서리 번호는 분석 전에만 (분석 뒤에는 경로가 잘 보이게) */
+    if (a->corner_count == 4 && a->rec_count == 0)
+        for (i = 0; i < 4; i++) {
+            wchar_t num[4] = { (wchar_t)(L'1' + i), 0 };
+            POINT c = photo_to_screen(m, a->corners[i]);
+            label_shadow(dc, c.x + 8, c.y - 22, num, C_GREEN);
+        }
+    if (!a->has_homography)
+        return;
+
+    old = SelectObject(dc, g_font_btn);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(255, 255, 255));
+    for (i = BALL_RED1; i <= BALL_RED2; i++) {
+        POINT t;
+        RECT box;
+        if (!a->ball_found[i]) continue;
+        t = photo_red_tag(m, i, 1);
+        box.left = t.x - 11; box.right = t.x + 12; box.top = t.y - 11; box.bottom = t.y + 12;
+        DrawTextW(dc, i == BALL_RED1 ? L"1" : L"2", -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    if (a->ball_found[a->cue]) {
+        RECT b = photo_badge(m, 1);
+        DrawTextW(dc, L"수구", -1, &b, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    SelectObject(dc, old);
+}
 
 static void paint_photo(HDC dc)
 {
     App *a = g_app;
-    double s;
-    int ox, oy, i;
-    HPEN pen;
-    HGDIOBJ old;
+    Smooth sm;
+    HDC big;
+    PhotoMap m1, mk;
 
-    fill_round(dc, TBL_X, TBL_Y, TBL_W, TBL_H, 24, RGB(34, 38, 50), RGB(34, 38, 50));
-    if (a->photo.pixels == NULL) {
-        text_w(dc, TBL_X + 300, TBL_Y + 230, L"[사진 열기]로 당구대 사진(BMP)을 열어 주세요.",
+    if (a->photo.pixels == NULL || g_photo_dib.bits == NULL) {
+        fill_round(dc, TBL_X, TBL_Y, TBL_W, TBL_H, 24, C_PANEL, C_PANEL);
+        text_w(dc, TBL_X + 300, TBL_Y + 230, L"[사진 열기]로 당구대 사진(JPG, PNG, BMP)을 열어 주세요.",
                g_font_text, RGB(200, 205, 220));
         return;
     }
-    photo_fit(&s, &ox, &oy);
-    draw_dib(dc, &g_photo_dib, ox, oy, s);
-
-    /* 모서리 사각형 */
-    if (a->corner_count == 4 && !g_clicking) {
-        pen = CreatePen(PS_SOLID, 2, C_GREEN);
-        old = SelectObject(dc, pen);
-        MoveToEx(dc, ox + (int)(a->corners[3].x * s), oy + (int)(a->corners[3].y * s), NULL);
-        for (i = 0; i < 4; i++)
-            LineTo(dc, ox + (int)(a->corners[i].x * s), oy + (int)(a->corners[i].y * s));
-        SelectObject(dc, old);
-        DeleteObject(pen);
-        for (i = 0; i < 4; i++) {
-            wchar_t num[4] = { (wchar_t)(L'1' + i), 0 };
-            int cx = ox + (int)(a->corners[i].x * s), cy = oy + (int)(a->corners[i].y * s);
-            circle(dc, cx, cy, 6, -1, C_GREEN, 2);
-            label_shadow(dc, cx + 8, cy - 22, num, C_GREEN);
-        }
-    }
-    /* 찍는 중인 점 */
-    if (g_clicking)
-        for (i = 0; i < g_click_count; i++) {
-            wchar_t num[4] = { (wchar_t)(L'1' + i), 0 };
-            int cx = ox + (int)(g_clicks[i].x * s), cy = oy + (int)(g_clicks[i].y * s);
-            circle(dc, cx, cy, 6, -1, RGB(255, 0, 255), 2);
-            label_shadow(dc, cx + 8, cy - 22, num, RGB(255, 0, 255));
-        }
-
-    /* 찾은 공을 사진 위에 다시 표시 (원근 보정이 맞는지 눈으로 확인) */
-    if (a->has_homography)
-        for (i = 0; i < BALL_COUNT; i++) {
-            Point p, q;
-            int rad;
-            if (!a->ball_found[i]) continue;
-            p = homography_apply(&a->table_to_photo, a->balls[i]);
-            q.x = a->balls[i].x + a->table.ball_radius * 1.6;
-            q.y = a->balls[i].y;
-            q = homography_apply(&a->table_to_photo, q);
-            rad = (int)(hypot(q.x - p.x, q.y - p.y) * s) + 2;
-            circle(dc, ox + (int)(p.x * s), oy + (int)(p.y * s), rad, -1, mark_color(i), 2);
-            if (i == a->cue) {
-                circle(dc, ox + (int)(p.x * s), oy + (int)(p.y * s), rad + 5, -1, C_GREEN, 3);
-                label_shadow(dc, ox + (int)(p.x * s) - 16, oy + (int)(p.y * s) - rad - 30, L"수구", C_GREEN);
-            }
-        }
+    m1 = photo_map(TBL_X + 8, TBL_Y + 8, TBL_W - 16, TBL_H - 16);   /* 원래 크기 (글씨용) */
+    mk = photo_map(8, 8, TBL_W - 16, TBL_H - 16);                   /* SS 배 크기 (그림용) */
+    mk.ox *= SS;
+    mk.oy *= SS;
+    mk.s *= SS;
+    big = smooth_begin(&sm, dc, TBL_X, TBL_Y, TBL_W, TBL_H, C_BG);
+    fill_round(big, 0, 0, TBL_W * SS, TBL_H * SS, 24 * SS, C_PANEL, C_PANEL);
+    draw_photo_shapes(big, &mk, SS);
+    smooth_end(&sm, dc);
+    draw_photo_labels(dc, &m1);
 }
 
 /* ---------- 오른쪽 카드의 그림 아이콘 (k 배 크기로 그린다) ---------- */
@@ -702,7 +859,7 @@ static void paint_cards(HDC dc)
     const Recommendation *r = a->rec_count > 0 ? &a->rec[g_sel] : NULL;
     int row_h = (CARD_H - 24) / 5, i;
     int lx = CARD_X + 26, icx = CARD_X + CARD_W - 66;
-    char value[128], sub[128];
+    char value[128], sub[128], sub2[128];
     Smooth sm;
     HDC big;
     const int box = 110, c = box / 2 * SS;   /* 아이콘 칸 크기, 큰 그림에서의 가운데 */
@@ -719,7 +876,7 @@ static void paint_cards(HDC dc)
             text_w(dc, lx, y + 52, L"—", g_font_value, RGB(200, 204, 214));
             continue;
         }
-        value[0] = sub[0] = '\0';
+        value[0] = sub[0] = sub2[0] = '\0';
         switch (i) {
         case 0:
             snprintf(value, sizeof value, "%s", ball_name(r->first_target));
@@ -759,12 +916,14 @@ static void paint_cards(HDC dc)
             break;
         case 4:
             snprintf(value, sizeof value, "%d / 10", r->power_level);
-            snprintf(sub, sizeof sub, "초속 %.1f m/s", r->shot.speed);
+            snprintf(sub, sizeof sub, "초속 %.1f m/s · %s", r->shot.speed, shot_speed_feel(r->shot.speed));
+            snprintf(sub2, sizeof sub2, "%s", shot_roll_feel(&a->table, r->shot.speed));
             icon_power(dc, CARD_X + CARD_W - 26 - 156, cy, r->power_level);
             break;
         }
         text_u8(dc, lx, y + 50, value, g_font_value, C_TEXT);
         text_u8(dc, lx, y + 92, sub, g_font_small, C_GRAY);
+        text_u8(dc, lx, y + 110, sub2, g_font_small, C_BLUE);
     }
 }
 
@@ -779,6 +938,7 @@ static void paint_header(HDC dc)
     draw_ball_k(big, 14 * SS, 14 * SS, 11 * SS, BALL_RED1, SS);
     smooth_end(&sm, dc);
     text_w(dc, 54, 14, L"CueRater  —  4구 샷 추천", g_font_title, RGB(255, 255, 255));
+    text_w(dc, 972, 18, L"수구", g_font_btn, RGB(170, 182, 214));   /* [흰공][노란공] 버튼 앞 */
 }
 
 static void paint_legend(HDC dc)
@@ -836,7 +996,7 @@ static void paint_all(HWND hwnd, HDC dc)
     fill_rect(dc, 0, 0, rc.right, rc.bottom, C_BG);
     paint_header(dc);
 
-    if (g_view == VIEW_RESULT && !g_clicking)
+    if (g_view == VIEW_TOP)
         paint_table(dc, TBL_X, TBL_Y, TBL_W, TBL_H);
     else
         paint_photo(dc);
@@ -851,7 +1011,7 @@ static void paint_all(HWND hwnd, HDC dc)
     } else if (a->has_homography) {
         snprintf(info, sizeof info, "[분석]을 누르면 %s 기준 추천 샷이 나옵니다", ball_name(a->cue));
     } else {
-        snprintf(info, sizeof info, "모서리를 확인한 뒤 [분석]을 누르면 추천 샷이 나옵니다");
+        snprintf(info, sizeof info, "수구를 고르고 [분석]을 누르면 추천 샷이 나옵니다");
     }
     text_u8(dc, TBL_X + 4, INFO_Y, info, g_font_text, C_GRAY);
     paint_legend(dc);
@@ -869,7 +1029,10 @@ static void draw_button(const DRAWITEMSTRUCT *d)
 {
     HDC dc = d->hDC;
     int id = (int)d->CtlID;
-    int top_row = id <= ID_ANALYZE;
+    int top_row = id == ID_OPEN || id == ID_CUE || id == ID_CUE_Y || id == ID_ANALYZE;
+    int cue_btn = id == ID_CUE || id == ID_CUE_Y;
+    int cue_ball = id == ID_CUE ? BALL_WHITE : BALL_YELLOW;
+    int chosen = cue_btn && g_app->cue == cue_ball;   /* 지금 고른 수구 버튼 */
     int primary = id == ID_ANALYZE || id == ID_SAVE;
     int pressed = (d->itemState & ODS_SELECTED) != 0, disabled = (d->itemState & ODS_DISABLED) != 0;
     int w = d->rcItem.right - d->rcItem.left, h = d->rcItem.bottom - d->rcItem.top;
@@ -895,15 +1058,20 @@ static void draw_button(const DRAWITEMSTRUCT *d)
         border = top_row ? C_NAVY2 : C_LINE;
         ink = top_row ? RGB(120, 132, 170) : RGB(184, 188, 200);
     }
-    if (id == ID_CUE && !disabled)
-        border = C_CUE;                                  /* 수구 버튼은 "수구" 표시와 같은 초록 테두리 */
+    if (chosen) {                                         /* 고른 수구는 "수구" 표시와 같은 초록 */
+        fill = pressed ? RGB(14, 150, 82) : C_CUE;
+        border = fill;
+        ink = RGB(255, 255, 255);
+    } else if (cue_btn) {                                 /* 고르지 않은 쪽은 흐리게 */
+        ink = RGB(170, 182, 214);
+    }
     fill_rect(dc, 0, 0, w, h, top_row ? C_NAVY : C_BG);   /* 둥근 모서리 바깥 */
     fill_round(dc, 0, 0, w, h, 12, fill, border);
 
-    if (id == ID_CUE) {   /* 지금 수구를 공 그림으로 보여 준다 */
+    if (cue_btn) {   /* 버튼 앞에 그 공 그림 */
         Smooth sm;
         HDC big = smooth_begin(&sm, dc, 12, h / 2 - 10, 20, 20, fill);
-        draw_ball_k(big, 10 * SS, 10 * SS, 8 * SS, g_app->cue, SS);
+        draw_ball_k(big, 10 * SS, 10 * SS, 8 * SS, cue_ball, SS);
         smooth_end(&sm, dc);
         rc.left += 26;
     }
@@ -919,15 +1087,15 @@ static void update_buttons(void)
 {
     App *a = g_app;
     int has_result = a->has_homography;
+    EnableWindow(g_buttons[ID_ANALYZE - ID_OPEN], a->corner_count == 4);   /* 사진이 열려야 분석 */
     EnableWindow(g_buttons[ID_PREV - ID_OPEN], a->rec_count > 1);
     EnableWindow(g_buttons[ID_NEXT - ID_OPEN], a->rec_count > 1);
     EnableWindow(g_buttons[ID_VIEW - ID_OPEN], has_result);
     EnableWindow(g_buttons[ID_SAVE - ID_OPEN], has_result);
     SetWindowTextW(g_buttons[ID_VIEW - ID_OPEN],
-                   g_view == VIEW_RESULT ? L"사진 보기" : L"결과 보기");
-    SetWindowTextW(g_buttons[ID_CUE - ID_OPEN],
-                   a->cue == BALL_WHITE ? L"수구: 흰공" : L"수구: 노란공");
-    InvalidateRect(g_buttons[ID_CUE - ID_OPEN], NULL, FALSE);
+                   g_view == VIEW_TOP ? L"사진에서 보기" : L"위에서 보기");
+    InvalidateRect(g_buttons[ID_CUE - ID_OPEN], NULL, FALSE);     /* 고른 수구 색을 다시 그린다 */
+    InvalidateRect(g_buttons[ID_CUE_Y - ID_OPEN], NULL, FALSE);
     if (!has_result)
         g_view = VIEW_PHOTO;
 }
@@ -968,14 +1136,13 @@ static void on_open(HWND hwnd)
     memset(&ofn, 0, sizeof ofn);
     ofn.lStructSize = sizeof ofn;
     ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = L"BMP 그림 (*.bmp)\0*.bmp\0모든 파일\0*.*\0";
+    ofn.lpstrFilter = L"사진 (*.jpg, *.png, *.bmp)\0*.jpg;*.jpeg;*.png;*.bmp\0모든 파일\0*.*\0";
     ofn.lpstrFile = wpath;
     ofn.nMaxFile = 1024;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
     if (!GetOpenFileNameW(&ofn))
         return;
     WideCharToMultiByte(CP_UTF8, 0, wpath, -1, path, sizeof path, NULL, NULL);
-    g_clicking = 0;
     app_load_photo(g_app, path);
     refresh_photo();
 }
@@ -986,11 +1153,10 @@ static void on_analyze(HWND hwnd)
     snprintf(g_app->message, sizeof g_app->message, "분석 중... (몇 초 걸립니다)");
     InvalidateRect(hwnd, NULL, FALSE);
     UpdateWindow(hwnd);
-    g_clicking = 0;
     app_analyze(g_app);
     g_analyzed = 1;
     g_sel = 0;
-    g_view = g_app->has_homography ? VIEW_RESULT : VIEW_PHOTO;
+    g_view = VIEW_PHOTO;   /* 분석 결과는 찍은 사진 위에 먼저 보여 준다 */
     SetCursor(old);
 }
 
@@ -1047,55 +1213,34 @@ static void on_save(void)
     }
 }
 
-static void on_photo_click(int mx, int my)
-{
-    App *a = g_app;
-    double s;
-    int ox, oy;
-    Point p;
-
-    if (!g_clicking || a->photo.pixels == NULL)
-        return;
-    photo_fit(&s, &ox, &oy);
-    p.x = (mx - ox) / s;
-    p.y = (my - oy) / s;
-    if (p.x < 0 || p.y < 0 || p.x >= a->photo.width || p.y >= a->photo.height)
-        return;
-    g_clicks[g_click_count++] = p;
-    if (g_click_count < 4) {
-        snprintf(a->message, sizeof a->message, "%d번 모서리를 찍어 주세요.", g_click_count + 1);
-    } else {
-        g_clicking = 0;
-        app_set_corners(a, g_clicks);
-        refresh_photo();
-    }
-}
-
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
     case WM_CREATE: {
-        static const wchar_t *labels[10] = {
-            L"사진 열기", L"자동 모서리", L"모서리 찍기", L"긴쿠션 바꾸기", L"수구 바꾸기", L"분석",
-            L"◀  이전 추천", L"다음 추천  ▶", L"결과 보기", L"result.bmp 저장"
+        /* 버튼 8개: 앞 4개는 머리줄 오른쪽, 뒤 4개는 당구대 그림 아래 */
+        static const int ids[8] = { ID_OPEN, ID_CUE, ID_CUE_Y, ID_ANALYZE, ID_PREV, ID_NEXT, ID_VIEW, ID_SAVE };
+        static const wchar_t *labels[8] = {
+            L"사진 열기", L"흰공", L"노란공", L"분석",
+            L"◀  이전 추천", L"다음 추천  ▶", L"위에서 보기", L"result.bmp 저장"
         };
-        static const int top_w[6] = { 98, 106, 106, 118, 140, 90 };   /* 머리줄 버튼 너비 */
-        int i, top_x = CLIENT_W - 16 - (98 + 106 + 106 + 118 + 140 + 90) - 5 * 8;
-        for (i = 0; i < 10; i++) {
+        /* 머리줄: [사진 열기]  수구 [흰공][노란공]  [분석] — "수구" 글씨는 paint_header 가 x=972 에 쓴다 */
+        static const int top_x[4] = { 840, 1012, 1112, 1238 };
+        static const int top_w[4] = { 116, 96, 110, 110 };
+        int i;
+        for (i = 0; i < 8; i++) {
             int x, y, w, h;
-            if (i < 6) {   /* 머리줄 오른쪽 */
+            if (i < 4) {   /* 머리줄 오른쪽 */
                 w = top_w[i]; h = 36;
-                x = top_x;
-                top_x += w + 8;
+                x = top_x[i];
                 y = (HEAD_H - h) / 2;
             } else {       /* 당구대 그림 아래 */
                 w = 176; h = 44;
-                x = TBL_X + (i - 6) * (w + 14);
+                x = TBL_X + (i - 4) * (w + 14);
                 y = BTN_Y;
             }
-            g_buttons[i] = CreateWindowW(L"BUTTON", labels[i], WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                                         x, y, w, h, hwnd, (HMENU)(INT_PTR)(ID_OPEN + i),
-                                         GetModuleHandleW(NULL), NULL);
+            g_buttons[ids[i] - ID_OPEN] = CreateWindowW(L"BUTTON", labels[i],
+                                                        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, x, y, w, h, hwnd,
+                                                        (HMENU)(INT_PTR)ids[i], GetModuleHandleW(NULL), NULL);
         }
         update_buttons();
         return 0;
@@ -1109,58 +1254,37 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case ID_OPEN:
             on_open(hwnd);
             break;
-        case ID_AUTO:
-            g_clicking = 0;
-            app_auto_corners(g_app);
-            refresh_photo();
-            break;
-        case ID_CLICK:
-            if (g_app->photo.pixels == NULL) break;
-            g_clicking = 1;
-            g_click_count = 0;
-            g_view = VIEW_PHOTO;
-            snprintf(g_app->message, sizeof g_app->message,
-                     "쿠션 코가 만나는 모서리 4곳을 시계 방향으로 찍어 주세요. "
-                     "1번→2번은 긴 쿠션입니다. 1번 모서리를 찍어 주세요.");
-            break;
-        case ID_ROTATE:
-            app_rotate_corners(g_app);
-            refresh_photo();
-            break;
         case ID_CUE:
-            g_app->cue = (g_app->cue == BALL_WHITE) ? BALL_YELLOW : BALL_WHITE;
+        case ID_CUE_Y: {
+            int ball = LOWORD(wp) == ID_CUE ? BALL_WHITE : BALL_YELLOW;
+            if (g_app->cue == ball)   /* 이미 고른 공을 다시 누르면 그대로 */
+                break;
+            g_app->cue = ball;
             g_app->rec_count = 0;
             g_app->path_count = 0;
             g_app->target_path_count = 0;
             g_sel = 0;
             g_analyzed = 0;
-            snprintf(g_app->message, sizeof g_app->message, "수구를 %s(으)로 바꿨습니다. [분석]을 눌러 주세요.",
+            snprintf(g_app->message, sizeof g_app->message, "수구를 %s(으)로 골랐습니다. [분석]을 눌러 주세요.",
                      g_app->cue == BALL_WHITE ? "흰공" : "노란공");
             break;
+        }
         case ID_ANALYZE:
             on_analyze(hwnd);
             break;
         case ID_PREV:
             select_rec(g_sel - 1);
-            g_view = VIEW_RESULT;
             break;
         case ID_NEXT:
             select_rec(g_sel + 1);
-            g_view = VIEW_RESULT;
             break;
         case ID_VIEW:
-            g_view = g_view == VIEW_RESULT ? VIEW_PHOTO : VIEW_RESULT;
+            g_view = g_view == VIEW_TOP ? VIEW_PHOTO : VIEW_TOP;
             break;
         case ID_SAVE:
             on_save();
             break;
         }
-        update_buttons();
-        InvalidateRect(hwnd, NULL, FALSE);
-        return 0;
-
-    case WM_LBUTTONDOWN:
-        on_photo_click((short)LOWORD(lp), (short)HIWORD(lp));
         update_buttons();
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;

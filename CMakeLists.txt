@@ -14,6 +14,9 @@ add_library(cuerater_core STATIC
     src/app.c          # 이찬민
 )
 target_include_directories(cuerater_core PUBLIC src)
+if(WIN32)
+    target_link_libraries(cuerater_core PUBLIC gdiplus)   # JPG/PNG 읽기 (윈도우 기본 기능)
+endif()
 if(MSVC)
     target_compile_options(cuerater_core PUBLIC /utf-8)
 else()
