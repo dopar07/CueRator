@@ -29,6 +29,7 @@ static void clear_results(App *app)
         app->ball_found[i] = 0;
     app->rec_count = 0;
     app->path_count = 0;
+    app->target_path_count = 0;
 }
 
 void app_init(App *app)
@@ -194,8 +195,10 @@ int app_analyze(App *app)
         memset(&r, 0, sizeof r);
         r.path = app->path;
         r.path_capacity = MAX_PATH_POINTS;
+        r.target_path = app->target_path;
         shot_simulate(&app->table, app->balls, app->cue, &app->rec[0].shot, &r);
         app->path_count = r.path_count;
+        app->target_path_count = r.target_path_count;
     }
     snprintf(app->message, sizeof app->message, "분석 완료: 추천 샷 %d개", app->rec_count);
     return 0;

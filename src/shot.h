@@ -17,6 +17,10 @@ typedef struct {
     Point *path;
     int path_capacity;
     int path_count;
+
+    /* 처음 맞힌 목적구의 궤적 (그리기용). NULL 이면 기록 안 함. 크기는 path_capacity 와 같다 */
+    Point *target_path;
+    int target_path_count;
 } SimResult;
 
 /* cue = BALL_WHITE 또는 BALL_YELLOW. 0 = 성공 */

@@ -105,6 +105,8 @@ typedef struct {
     int rec_count;
     Point path[MAX_PATH_POINTS]; /* 추천 1번 수구 예상 경로 */
     int path_count;
+    Point target_path[MAX_PATH_POINTS]; /* 추천 1번 목적구 예상 경로 */
+    int target_path_count;
 
     char message[512];           /* 상태 메시지 (UTF-8) */
 } App;

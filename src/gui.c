@@ -80,6 +80,7 @@
 #define C_CUSHION RGB(34, 74, 146)
 #define C_CLOTH   RGB(44, 92, 172)
 #define C_GREEN   RGB(0, 230, 120)
+#define C_ORANGE  RGB(246, 150, 52)
 
 #define VIEW_PHOTO  0
 #define VIEW_RESULT 1
@@ -343,6 +344,19 @@ static void paint_table(HDC dc, int bx, int by, int bw, int bh)
         int y = py + ph * i / 4;
         circle(dc, px - RAIL / 2 - 3, y, 3, (long)RGB(240, 232, 214), RGB(240, 232, 214), 1);
         circle(dc, px + pw + RAIL / 2 + 3, y, 3, (long)RGB(240, 232, 214), RGB(240, 232, 214), 1);
+    }
+
+    /* 목적구 경로: 주황 실선 */
+    n = a->target_path_count;
+    if (a->rec_count > 0 && n > 1) {
+        HPEN pen = thick_pen(3, C_ORANGE, 0);
+        HGDIOBJ old = SelectObject(dc, pen);
+        for (i = 0; i < n; i++)
+            pts[i] = table_to_screen(&m, a->target_path[i]);
+        Polyline(dc, pts, n);
+        SelectObject(dc, old);
+        DeleteObject(pen);
+        circle(dc, pts[n - 1].x, pts[n - 1].y, r, -1, C_ORANGE, 1);   /* 목적구가 멈추는 곳 */
     }
 
     /* 수구 경로: 맞기 전은 점선, 고스트볼은 점선 원, 맞은 뒤는 실선 */
@@ -649,23 +663,29 @@ static void paint_legend(HDC dc)
     old = SelectObject(dc, pen);
     MoveToEx(dc, TBL_X + 4, y, NULL); LineTo(dc, TBL_X + 38, y);
     SelectObject(dc, old); DeleteObject(pen);
-    text_w(dc, TBL_X + 46, y - 10, L"수구 경로 (맞기 전)", g_font_small, C_GRAY);
+    text_w(dc, TBL_X + 46, y - 10, L"수구 (맞기 전)", g_font_small, C_GRAY);
 
     pen = thick_pen(3, C_GRAY, 0);
     old = SelectObject(dc, pen);
-    MoveToEx(dc, TBL_X + 210, y, NULL); LineTo(dc, TBL_X + 244, y);
+    MoveToEx(dc, TBL_X + 166, y, NULL); LineTo(dc, TBL_X + 200, y);
     SelectObject(dc, old); DeleteObject(pen);
-    text_w(dc, TBL_X + 252, y - 10, L"맞은 뒤", g_font_small, C_GRAY);
+    text_w(dc, TBL_X + 208, y - 10, L"수구 (맞은 뒤)", g_font_small, C_GRAY);
+
+    pen = thick_pen(3, C_ORANGE, 0);
+    old = SelectObject(dc, pen);
+    MoveToEx(dc, TBL_X + 326, y, NULL); LineTo(dc, TBL_X + 360, y);
+    SelectObject(dc, old); DeleteObject(pen);
+    text_w(dc, TBL_X + 368, y - 10, L"목적구 경로", g_font_small, C_GRAY);
 
     pen = thick_pen(2, C_GRAY, 1);
     old = SelectObject(dc, pen);
     SelectObject(dc, GetStockObject(NULL_BRUSH));
-    Ellipse(dc, TBL_X + 340, y - 9, TBL_X + 358, y + 9);
+    Ellipse(dc, TBL_X + 470, y - 9, TBL_X + 488, y + 9);
     SelectObject(dc, old); DeleteObject(pen);
-    text_w(dc, TBL_X + 366, y - 10, L"고스트볼: 맞는 순간 수구 자리", g_font_small, C_GRAY);
+    text_w(dc, TBL_X + 496, y - 10, L"고스트볼: 맞는 순간 수구 자리", g_font_small, C_GRAY);
 
-    circle(dc, TBL_X + 620, y, 8, -1, C_GREEN, 2);
-    text_w(dc, TBL_X + 636, y - 10, L"초록 테두리: 수구", g_font_small, C_GRAY);
+    circle(dc, TBL_X + 730, y, 8, -1, C_GREEN, 2);
+    text_w(dc, TBL_X + 746, y - 10, L"초록 테두리: 수구", g_font_small, C_GRAY);
 }
 
 static void paint_all(HWND hwnd, HDC dc)
@@ -781,8 +801,10 @@ static void select_rec(int i)
     memset(&r, 0, sizeof r);
     r.path = a->path;
     r.path_capacity = MAX_PATH_POINTS;
+    r.target_path = a->target_path;
     shot_simulate(&a->table, a->balls, a->cue, &a->rec[g_sel].shot, &r);
     a->path_count = r.path_count;
+    a->target_path_count = r.target_path_count;
 }
 
 static void on_open(HWND hwnd)
@@ -954,6 +976,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_app->cue = (g_app->cue == BALL_WHITE) ? BALL_YELLOW : BALL_WHITE;
             g_app->rec_count = 0;
             g_app->path_count = 0;
+            g_app->target_path_count = 0;
             g_sel = 0;
             snprintf(g_app->message, sizeof g_app->message, "수구를 %s(으)로 바꿨습니다. [분석]을 눌러 주세요.",
                      g_app->cue == BALL_WHITE ? "흰공" : "노란공");

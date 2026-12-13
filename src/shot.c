@@ -237,6 +237,7 @@ int shot_simulate(const Table *t, const Point pos[BALL_COUNT], int cue,
     res->hit_side = 0;
     res->cushions = 0;
     res->path_count = 0;
+    res->target_path_count = 0;
 
     memset(b, 0, sizeof b);
     for (i = 0; i < BALL_COUNT; i++) {
@@ -295,6 +296,15 @@ int shot_simulate(const Table *t, const Point pos[BALL_COUNT], int cue,
             res->path[res->path_count].x = b[cue].x;
             res->path[res->path_count].y = b[cue].y;
             res->path_count++;
+        }
+        /* 목적구 궤적: 맞기 전 자리에서 시작해 멈출 때까지 */
+        if (record && res->target_path != NULL && res->first_hit >= 0 && step % PATH_EVERY == 0
+            && res->target_path_count < res->path_capacity) {
+            if (res->target_path_count == 0)
+                res->target_path[res->target_path_count++] = pos[res->first_hit];
+            res->target_path[res->target_path_count].x = b[res->first_hit].x;
+            res->target_path[res->target_path_count].y = b[res->first_hit].y;
+            res->target_path_count++;
         }
         if (!record && (res->foul || res->scored))
             break;
